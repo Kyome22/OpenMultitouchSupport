@@ -57,7 +57,7 @@ typedef struct {
 } MTTouch;
 
 typedef void *MTDeviceRef;
-typedef void (*MTFrameCallbackFunction)(MTDeviceRef device, MTTouch touches[], int numTouches, double timestamp, int frame);
+typedef int (*MTFrameCallbackFunction)(MTDeviceRef device, MTTouch touches[], int numTouches, double timestamp, int frame);
 typedef void (*MTPathCallbackFunction)(MTDeviceRef device, long pathID, long state, MTTouch* touch);
 
 bool MTDeviceIsAvailable(void); // true if can create default device
