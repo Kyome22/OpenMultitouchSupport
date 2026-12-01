@@ -18,6 +18,8 @@
 
 @property (strong, readwrite) NSMutableArray *listeners;
 @property (assign, readwrite) MTDeviceRef device;
+@property (atomic, assign, readwrite) BOOL isPausedForSleep;
+@property (atomic, assign, readwrite) uint64_t sleepGeneration;
 
 @end
 
@@ -49,6 +51,9 @@
 - (void)makeDevice {
     if (MTDeviceIsAvailable()) {
         self.device = MTDeviceCreateDefault();
+        if (!self.device) {
+            return;
+        }
         
         uuid_t guid;
         OSStatus err = MTDeviceGetGUID(self.device, &guid);
@@ -106,7 +111,23 @@
 }
 
 - (void)startHandlingMultitouchEvents {
+    self.isPausedForSleep = NO;
+    if (self.device != NULL) {
+        @try {
+            MTRegisterContactFrameCallback(self.device, contactEventHandler);
+            if (!MTDeviceIsRunning(self.device)) {
+                MTDeviceStart(self.device, 0);
+            }
+        } @catch (NSException *exception) {
+            NSLog(@"Failed Start Handling Multitouch Events");
+        }
+        return;
+    }
+
     [self makeDevice];
+    if (!self.device) {
+        return;
+    }
     @try {
         MTRegisterContactFrameCallback(self.device, contactEventHandler); // work
         // MTEasyInstallPrintCallbacks(self.device, YES, NO, NO, NO, NO, NO); // work
@@ -119,27 +140,66 @@
 }
 
 - (void)stopHandlingMultitouchEvents {
-    if (!MTDeviceIsRunning(self.device)) { return; }
+    MTDeviceRef dev = self.device;
+    if (!dev) { return; }
+    // Clear immediately to prevent dangling pointer / double-release across sleep or repeated stops.
+    self.device = NULL;
+    self.isPausedForSleep = NO;
     @try {
-        MTUnregisterContactFrameCallback(self.device, contactEventHandler); // work
-        // MTUnregisterPathCallback(self.device, pathEventHandler); // work
-        // MTUnregisterImageCallback(self.device, MTImagePrintCallback); // not work
-        MTDeviceStop(self.device);
-        MTDeviceRelease(self.device);
+        MTUnregisterContactFrameCallback(dev, contactEventHandler); // work
+        // MTUnregisterPathCallback(dev, pathEventHandler); // work
+        // MTUnregisterImageCallback(dev, MTImagePrintCallback); // not work
     } @catch (NSException *exception) {
-        NSLog(@"Failed Stop Handling Multitouch Events");
+        NSLog(@"Failed Unregistering Multitouch Callback");
     }
-}
 
-- (void)willSleep:(NSNotification *)note {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self stopHandlingMultitouchEvents];
+    // Give internal MultitouchSupport threads a brief drain window before stopping/releasing.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        @try {
+            if (MTDeviceIsRunning(dev)) {
+                MTDeviceStop(dev);
+            }
+            MTDeviceRelease(dev);
+        } @catch (NSException *exception) {
+            NSLog(@"Failed Stop Handling Multitouch Events");
+        }
     });
 }
 
+- (void)willSleep:(NSNotification *)note {
+    self.sleepGeneration += 1;
+    self.isPausedForSleep = YES;
+    // Unregister synchronously without calling MTDeviceStop/MTDeviceRelease during sleep teardown,
+    // which can trigger CFRunLoopSourceInvalidate / _CFAssertMismatchedTypeID SIGILL crashes.
+    MTDeviceRef dev = self.device;
+    if (dev) {
+        MTUnregisterContactFrameCallback(dev, contactEventHandler);
+    }
+}
+
 - (void)didWakeUp:(NSNotification *)note {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self startHandlingMultitouchEvents];
+    uint64_t generation = self.sleepGeneration;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (generation != self.sleepGeneration || self.listeners.count == 0) {
+            self.isPausedForSleep = NO;
+            return;
+        }
+
+        if (self.device != NULL) {
+            MTRegisterContactFrameCallback(self.device, contactEventHandler);
+            if (!MTDeviceIsRunning(self.device)) {
+                OSStatus status = MTDeviceStart(self.device, 0);
+                if (status != 0) {
+                    // Replace sleep-invalidated handle without calling MTDeviceStop on it.
+                    self.device = NULL;
+                    [self startHandlingMultitouchEvents];
+                    return;
+                }
+            }
+            self.isPausedForSleep = NO;
+        } else {
+            [self startHandlingMultitouchEvents];
+        }
     });
 }
 
@@ -184,7 +244,12 @@ static void dispatchResponse(dispatch_block_t block) {
     dispatch_sync(responseQueue, block);
 }
 
-static void contactEventHandler(MTDeviceRef eventDevice, MTTouch eventTouches[], int numTouches, double timestamp, int frame) {
+static int contactEventHandler(MTDeviceRef eventDevice, MTTouch eventTouches[], int numTouches, double timestamp, int frame) {
+    OpenMTManager *manager = OpenMTManager.sharedManager;
+    if (manager.isPausedForSleep) {
+        return 0;
+    }
+
     NSMutableArray *touches = [NSMutableArray array];
     
     for (int i = 0; i < numTouches; i++) {
@@ -198,7 +263,9 @@ static void contactEventHandler(MTDeviceRef eventDevice, MTTouch eventTouches[],
     event.frameID = frame;
     event.timestamp = timestamp;
     
-    [OpenMTManager.sharedManager handleMultitouchEvent:event];
+    [manager handleMultitouchEvent:event];
+    // Return 0 so frames pass through to macOS system gesture recognizers (required on macOS 27+).
+    return 0;
 }
 
 @end
